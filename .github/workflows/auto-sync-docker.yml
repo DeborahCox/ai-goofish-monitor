@@ -31,6 +31,10 @@ on:
         required: false
         default: false
 
+  pull_request:
+    types: [closed]
+    branches: ["master"]
+
 concurrency:
   group: auto-sync-docker-${{ github.repository }}
   cancel-in-progress: false
@@ -38,9 +42,14 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  IMAGE_NAME: ai-goofish
+  BASE_IMAGE_NAME: ai-goofish-base
+
 jobs:
   sync:
     name: Sync upstream into default branch
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -159,50 +168,91 @@ jobs:
           echo '仓库保持原状。若因冲突失败，请用 workflow_dispatch 选择 keep-local 或 take-upstream 后重试。' >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build Docker image via existing workflow
+    name: Build and push Docker images
     needs: sync
-    if: needs.sync.outputs.changed == 'true' || github.event.inputs.force_build == 'true'
+    if: |
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+      (github.event_name != 'pull_request' && (needs.sync.outputs.changed == 'true' || github.event.inputs.force_build == 'true'))
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
-      actions: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TARGET_BRANCH: ${{ needs.sync.outputs.target_branch }}
+      packages: write
 
     steps:
-      - name: Verify reusable build workflow exists
-        run: |
-          set -euo pipefail
-          if ! gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/docker-image.yml" --silent; then
-            echo '::error::缺少 .github/workflows/docker-image.yml，无法复用现有镜像构建配置。'
-            exit 1
-          fi
-          echo '复用现有 docker-image.yml'
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.event.repository.default_branch }}
 
-      - name: Trigger existing Docker build workflow
-        run: |
-          set -euo pipefail
-          echo "DISPATCH_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/docker-image.yml/dispatches" \
-            -f "ref=${TARGET_BRANCH}"
-          echo "已触发 docker-image.yml，ref=${TARGET_BRANCH}"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
-      - name: Wait for build result
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare image tags
+        id: prepare
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          BASE_IMAGE_NAME: ${{ env.BASE_IMAGE_NAME }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
         run: |
           set -euo pipefail
-          run_id=''
-          for _ in $(seq 1 12); do
-            run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/docker-image.yml/runs?event=workflow_dispatch&per_page=10" \
-              --jq ".workflow_runs[] | select(.created_at >= \"${DISPATCH_STARTED_AT}\") | .id" | head -n 1)"
-            [ -n "${run_id}" ] && break
-            sleep 5
-          done
-          if [ -z "${run_id}" ]; then
-            echo '::error::未找到被触发的 docker-image.yml 运行记录，请到 Actions 页面确认。'
-            exit 1
-          fi
-          echo "构建运行 ID: ${run_id}（${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}）"
-          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status --interval 15
+
+          owner_lower=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          base_image="ghcr.io/${owner_lower}/${BASE_IMAGE_NAME}:latest"
+
+          base_tags=(
+            "${base_image}"
+            "ghcr.io/${owner_lower}/${BASE_IMAGE_NAME}:${GITHUB_SHA}"
+          )
+
+          app_tags=(
+            "ghcr.io/${owner_lower}/${IMAGE_NAME}:latest"
+            "ghcr.io/${owner_lower}/${IMAGE_NAME}:${GITHUB_SHA}"
+          )
+
+          {
+            echo "base_image=${base_image}"
+            echo 'base_tags<<EOF'
+            printf '%s\n' "${base_tags[@]}"
+            echo EOF
+            echo 'app_tags<<EOF'
+            printf '%s\n' "${app_tags[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push base image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile.base
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          push: true
+          tags: ${{ steps.prepare.outputs.base_tags }}
+          cache-from: type=gha,scope=ai-goofish-base-docker
+          cache-to: type=gha,scope=ai-goofish-base-docker,mode=min,ignore-error=true
+
+      - name: Build and push release image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          push: true
+          build-args: |
+            BASE_IMAGE=${{ steps.prepare.outputs.base_image }}
+          tags: ${{ steps.prepare.outputs.app_tags }}
+          cache-from: type=gha,scope=ai-goofish-release-docker
+          cache-to: type=gha,scope=ai-goofish-release-docker,mode=min,ignore-error=true
